@@ -1,10 +1,11 @@
 // Cron tick：遍历已启用的 pair，重算 impulse，命中则实时调 AI 生成主动消息 → outbox + 推送。
 // worker.js 的 scheduled 和 server.js 的 node-cron 都调 runProactiveTick(env)。
 
-import { createProactiveStore, BACKEND_FIRE_COOLDOWN_MS, BACKEND_FAIL_COOLDOWN_MS, PROACTIVE_WINDOW_CAP } from '../store/proactiveStore.js';
+import { isSendCapReached, nextCapSends } from './sendCap.js';
+import { createProactiveStore, BACKEND_FAIL_COOLDOWN_MS, PROACTIVE_WINDOW_CAP } from '../store/proactiveStore.js';
 import { createOutboxStore } from '../store/outboxStore.js';
 import { createSubStore } from '../store/subStore.js';
-import { shouldFire, shouldFireInterval, resolveLocalHour } from './impulseEngine.js';
+import { shouldFire, shouldFireInterval, resolveLocalHour, intervalToMs } from './impulseEngine.js';
 import { runGeneration } from '../ai/aiCaller.js';
 import { dispatchPush } from '../push/pushSender.js';
 import { nowMs, extractPushBodies } from '../util/ids.js';
@@ -13,6 +14,8 @@ import { buildMemoryContext } from './mcpContext.js';
 import { runProactiveToolLoop } from './proactiveToolPrefetch.js';
 import { createKvStore } from '../store/kvStore.js';
 import { readTickMinutes, DEFAULT_TICK_MINUTES } from './tickConfig.js';
+import { weatherOccasion } from './weatherWatch.js';
+import { renderRandomSlots } from '../util/randomSlots.js';
 
 // 把滑窗消息渲染成转录文本（喂进 promptTemplate 的 {{RECENT_MESSAGES}}）
 // 🧭 誰 / 何時：用真名（角色標 (you)）+ 時間章（關閉時間感知不帶；自定義時間帶劇情時間）。
@@ -51,14 +54,38 @@ function fillTemplate(template, { transcript, reason, memory }) {
         .replaceAll('{{MEMORY_CONTEXT}}', memory || '');
 }
 
+// ⏰ 时间承诺：到点后这么久之内都补发（和手机端本地后台同一个宽限）
+export const COMMITMENT_GRACE_MS = 30 * 60 * 1000;
+// 一条承诺只触发一次：用合成的「角色 id」占一个独立的 lastFired 槽（CAS），重叠的两轮 cron / 手机重送清单都不会让它发第二次
+const COMMITMENT_ONCE_MS = 3 * 24 * 60 * 60 * 1000;
+const commitmentSlot = (charId, id) => `${charId}#commit:${id}`;
+// 模型判定「已取消 / 已完成」的静默标记（宽松比对，同手机端 commitmentExtractor 的 SKIP_RE）
+const SKIP_COMMITMENT_RE = /\[\s*SKIP[\s_-]*COMMITMENT|^\s*SKIP[_-]COMMITMENT/i;
+
+/** 这一对此刻到期、还在宽限内的承诺（最早的那条） */
+export function dueCommitment(rec, now) {
+    const list = Array.isArray(rec?.commitments) ? rec.commitments : [];
+    return list
+        .filter(c => c && Number(c.triggerAt) <= now && now - Number(c.triggerAt) < COMMITMENT_GRACE_MS)
+        .sort((a, b) => a.triggerAt - b.triggerAt)[0] || null;
+}
+
 // 单轮 tick 的墙钟预算：Workers scheduled 有 CPU/时长上限，串行遍历所有 pair 同步调 AI
 //   （每个最长 180s）必然超时被杀 → 排后面的 pair 永不触发。给一个保守预算，超了就停，
 //   靠轮转游标下轮接着处理（pairsCursor）。Cloudflare 免费版 CPU 上限较紧，取 25s。
 const TICK_WALL_BUDGET_MS = 25_000;
 
-// 🔕 inbox 级全局节流：同一台手机（inbox）两条主动消息之间至少隔这么久。
-//    没有它时冷却只按 pair 算 → 注册了 10 个角色就可能 10 条几乎同时到，用户体感「被轰炸」。
-const INBOX_MIN_GAP_MS = 25 * 60 * 1000;
+// ⏱️ 云端主动的节奏必须和「糯叽机开着时」一模一样，中继不准自己再加限制：
+//    - 计时档：单对冷却 = 用户设的间隔
+//    - 真人模式：只看冲动值引擎（与手机端同一套，暖机期 / 刚发过的衰减都在引擎里），不另加冷却
+//    旧码不管用户怎么设都硬卡 20 分钟（单对）+ 25 分钟（整台手机），已全部拿掉。
+//    只留 1 分钟下限：手机端后台循环本来就每分钟评估一次，同时防重叠 tick 对同一对双发。
+//    想少收由用户自己的「一段时间内最多几次」上限管。
+const PAIR_MIN_GAP_MS = 60 * 1000;
+function pairCooldownMs(rec) {
+    if (rec?.mode === 'interval') return Math.max(PAIR_MIN_GAP_MS, intervalToMs(rec.interval, rec.intervalUnit));
+    return PAIR_MIN_GAP_MS;
+}
 // 复用 pair 级的 lastFired 存储（合成 key），避免改三套 store 实现。
 const INBOX_SLOT_USER = '_';
 const INBOX_SLOT_CHAR = 'inbox';
@@ -232,16 +259,30 @@ export async function runProactiveTick(env) {
             // 后端冷却（快照早跳过，省掉后面 verdict/记忆/工具的开销）：用 listEnabled 拍的快照先粗筛。
             //    ⚠️ 这只是早跳过，不是权威判定——快照可能过期（两轮重叠 cron 都拍到旧值），
             //    权威判定在生成前用 claimFireIfStale 做 CAS（见下）。
-            if (rec.lastFiredAt && (now - rec.lastFiredAt) < BACKEND_FIRE_COOLDOWN_MS) {
-                const remainingMinutes = Math.ceil((rec.lastFiredAt + BACKEND_FIRE_COOLDOWN_MS - now) / 60_000);
+            // ⏰ 承诺到点：最高优先，不看冷却 / 冲动值 / inbox 节流（答应好的事必须兑现）
+            let commit = dueCommitment(rec, now);
+            // 🌦️ 天氣突變：早上到點查一次預報，有特別的天氣才算一條（同一 inbox 一天一位角色）
+            if (!commit && rec.weatherWatch) {
+                try { commit = await weatherOccasion(rec, now); } catch { commit = null; }
+            }
+            const cooldownMs = pairCooldownMs(rec);
+            if (!commit && rec.lastFiredAt && (now - rec.lastFiredAt) < cooldownMs) {
+                const remainingMinutes = Math.ceil((rec.lastFiredAt + cooldownMs - now) / 60_000);
                 result = { checked: true, status: 'skipped', reasonCode: 'role_cooldown', remainingMinutes,
-                    reason: `角色仍在发送冷却或占位期，约剩 ${remainingMinutes} 分钟，未计算冲动分数` };
+                    reason: `角色仍在用户设定的间隔或防重复占位期，约剩 ${remainingMinutes} 分钟，未计算冲动分数` };
+                continue;
+            }
+            // 🔢 用户设的「一段时间内最多主动几次」：窗口内已发满 → 不管冲动值 / 承诺，先憋着
+            if (isSendCapReached(rec, now)) {
+                result = { checked: true, status: 'skipped', reasonCode: 'send_cap_reached', reason: '已达到用户设定的时间窗口内主动消息次数上限' };
                 continue;
             }
 
             // 两种触发档：'impulse'(真人模式) / 'interval'(普通后台主动，计时+概率高中低)
             stage = 'evaluate';
-            if (rec.mode === 'interval') {
+            if (commit) {
+                verdict = { fire: true, reason: commit.reason || 'commitment due' };
+            } else if (rec.mode === 'interval') {
                 verdict = shouldFireInterval({
                     now, lastFiredAt: rec.lastFiredAt || 0,
                     interval: rec.interval, intervalUnit: rec.intervalUnit, probability: rec.probability,
@@ -299,32 +340,36 @@ export async function runProactiveTick(env) {
                 break;
             }
             stage = 'claim_role';
-            const claimed = await proactive.claimFireIfStale(
-                rec.inboxId, rec.userId, rec.charId, now, BACKEND_FIRE_COOLDOWN_MS
-            );
-            if (!claimed) {
-                result = { checked: true, status: 'skipped', reasonCode: 'role_claim_denied', reason: '已达到触发条件，但再次确认时角色仍在冷却或已被其他轮次占位' };
-                continue;
-            }
-
-            // 🔕 inbox 级全局节流：同一台手机上，不管注册了多少角色，两条主动消息之间至少隔
-            //    INBOX_MIN_GAP_MS。抢不到就本轮不发（pair 槽已抢，下次自然按各自节奏重来）。
-            let prevInboxFire = 0;
-            stage = 'claim_inbox';
-            try { prevInboxFire = await proactive.getLastFired(rec.inboxId, INBOX_SLOT_USER, INBOX_SLOT_CHAR); } catch { prevInboxFire = 0; }
-            let inboxClaimed = true;
-            try {
-                inboxClaimed = await proactive.claimFireIfStale(
-                    rec.inboxId, INBOX_SLOT_USER, INBOX_SLOT_CHAR, now, INBOX_MIN_GAP_MS
+            if (commit) {
+                const once = await proactive.claimFireIfStale(
+                    rec.inboxId, rec.userId, commitmentSlot(rec.charId, commit.id), now, COMMITMENT_ONCE_MS
                 );
-            } catch { inboxClaimed = true; /* 老 store 无此能力：不节流，照旧 */ }
-            if (!inboxClaimed) {
-                result = { checked: true, status: 'skipped', reasonCode: 'inbox_cooldown',
-                    reason: '已达到触发条件，但同一手机 25 分钟内已有主动发送或占位，本角色暂缓' };
-                if (prevInboxFire && now - prevInboxFire < INBOX_MIN_GAP_MS) {
-                    result.remainingMinutes = Math.ceil((prevInboxFire + INBOX_MIN_GAP_MS - now) / 60_000);
+                if (!once) {
+                    result = { checked: true, status: 'skipped', reasonCode: 'commitment_already_claimed', reason: '这条承诺或到点事件已经触发过，本轮不重复发送' };
+                    continue;
                 }
-                continue;
+                // 同一组（同一个节日 / 同一天的天气）：这个 inbox 只让第一位角色开口，其他人这条直接作废
+                if (commit.group) {
+                    const groupOnce = await proactive.claimFireIfStale(
+                        rec.inboxId, INBOX_SLOT_USER, `grp:${commit.group}`, now, COMMITMENT_ONCE_MS
+                    );
+                    if (!groupOnce) {
+                        result = { checked: true, status: 'skipped', reasonCode: 'occasion_group_claimed', reason: '同组节日或天气事件已有其他角色触发，本轮不重复发送' };
+                        await proactive.patch(rec.inboxId, rec.userId, rec.charId, {
+                            commitments: (rec.commitments || []).filter(c => c.id !== commit.id),
+                        });
+                        continue;
+                    }
+                }
+                try { await proactive.claimFire(rec.inboxId, rec.userId, rec.charId, now); } catch { /* ignore */ }
+            } else {
+                const claimed = await proactive.claimFireIfStale(
+                    rec.inboxId, rec.userId, rec.charId, now, cooldownMs
+                );
+                if (!claimed) {
+                    result = { checked: true, status: 'skipped', reasonCode: 'role_claim_denied', reason: '已达到触发条件，但角色仍在设定间隔内或已被其他轮次占位' };
+                    continue;
+                }
             }
 
             // 命中 → 实时生成。messages 只有一条 system（手机端拼好的完整 prompt + 填充滑窗）
@@ -357,7 +402,11 @@ export async function runProactiveTick(env) {
             }
             // 先填即时真时间哨兵（§NOW_*§），再填滑窗/理由/记忆占位符。
             const timedTemplate = renderTimeTokens(rec.promptTemplate, rec.timeSpec, now, rec.lastInteractionAt || 0);
-            const systemContent = fillTemplate(timedTemplate, { transcript, reason: verdict.reason, memory });
+            // 🎲 隨機槽（隨機心聲預設 / 預設隨機頭部）：每次生成各抽一段，抽中哪段隨 outbox 帶回手機
+            const { text: slotted, picks: randomPicks } = renderRandomSlots(timedTemplate, rec.randomSlots, rec.lastRandomPicks);
+            let systemContent = fillTemplate(slotted, { transcript, reason: verdict.reason, memory });
+            // ⏰ 承诺到点：追加手机端拼好的「到点兑现」指令段（与本地后台主动同一份措辞）
+            if (commit?.block) systemContent += `\n\n${renderTimeTokens(commit.block, rec.timeSpec, now, rec.lastInteractionAt || 0)}`;
             // ⚠️ 必须追加一条 user 占位（与 APP 本地路径 useAIRespond.js 的「请开始回复。」对齐）：
             //    只有 system 一条时，OpenAI/Claude 能跑，但走 gemini 反代（OpenAI→Gemini 转译）时
             //    system 会被塞进 systemInstruction、不进 contents，导致 contents 为空 → 代理报
@@ -375,19 +424,15 @@ export async function runProactiveTick(env) {
                 error = String(e?.message || e);
             }
 
-            // 生成失败：设「短冷却」而非回退到原值或白占满 20min。
-            //    把 lastFiredAt 设成 now-(20min-5min) → 冷却闸算出来还剩 5min 就放行。
-            //    既不会 API 持续报错时每分钟 cron 重试烧钱，又不让用户等满 20min 才收到下一条。
+            // 生成失败：设「短冷却」——还剩 min(5 分钟, 该对冷却) 就放行，
+            //    API 持续报错时不会每轮都重试烧钱，也不让用户白等一整个间隔。
             //    失败不入 outbox（手机端对 error item 一律丢弃）、不发推送、不推进 lifeState/streak。
             if (error) {
                 result = { checked: true, status: 'generation_failed', reasonCode: failureKind(error),
                     reason: `已达到触发条件，但 AI 生成失败（${failureDescription(failureKind(error))}），本次没有保存新消息或发送推送` };
                 stage = 'generation_recovery';
-                const failMark = now - (BACKEND_FIRE_COOLDOWN_MS - BACKEND_FAIL_COOLDOWN_MS);
+                const failMark = now - (cooldownMs - Math.min(BACKEND_FAIL_COOLDOWN_MS, cooldownMs));
                 await proactive.claimFire(rec.inboxId, rec.userId, rec.charId, failMark);
-                // 生成失败没真发出消息 → 把 inbox 全局节流槽还回去，别白占 25 分钟让别的角色也哑火。
-                //   ⚠️ 传 1 而非 0：各 store 的 claimFire 对 0 走 `now || Date.now()` 会反而写成现在。
-                try { await proactive.claimFire(rec.inboxId, INBOX_SLOT_USER, INBOX_SLOT_CHAR, prevInboxFire || 1); } catch { /* ignore */ }
                 continue;
             }
             generated = true;
@@ -401,11 +446,34 @@ export async function runProactiveTick(env) {
                 // 生成时滑窗里最新一条消息的时间：手机排水时若本地已有比这更新的对话
                 //（滑窗同步节流没赶上），说明这条是拿旧上下文写的，会和前台回复重复 → 手机端丢弃。
                 basisAt: windowLatestAt(rec.recentMessages) || null,
+                ...(commit ? { commitmentId: commit.id } : {}),
+                ...(Object.keys(randomPicks).length ? { randomPicks } : {}),
             };
+            // 模型判定承诺已取消 / 已完成 → 仍入 outbox（手机据此把承诺标掉），但不推送、不转发、不进滑窗
+            const skippedCommit = !!commit && SKIP_COMMITMENT_RE.test(String(content || ''));
+            // 💬 连了微信 / iMessage 且开了「主动消息也发过去」→ 同一条也发过去。
+            //    先发再入 outbox 并标 mirroredTo：手机排水看到「用户在微信已经收到了」就照写不丢
+            //   （否则手机判定上下文过时丢弃 → 微信有、糯叽机没有）。
+            //    动态载入：聊天桥接核心会用到本文件的 renderTranscript，静态 import 会形成循环依赖
+            let mirroredTo = [];
+            if (!skippedCommit) {
+                try {
+                    const { mirrorProactiveToWechat } = await import('../wechat/routes.js');
+                    mirroredTo = (await mirrorProactiveToWechat(env, { inboxId: rec.inboxId, userId: rec.userId, charId: rec.charId, content })) || [];
+                } catch (e) { console.warn('[proactive] chat bridge mirror failed:', e?.message); }
+            }
             stage = 'save_message';
-            await outbox.put(rec.inboxId, item);
+            await outbox.put(rec.inboxId, mirroredTo.length ? { ...item, mirroredTo } : item);
             saved = true;
             savedMessages++;
+            if (skippedCommit) {
+                result = { checked: true, status: 'commitment_skipped', reasonCode: 'commitment_cancelled_or_completed',
+                    reason: '承诺已取消或完成，已保存结束标记，本轮不推送' };
+                await proactive.patch(rec.inboxId, rec.userId, rec.charId, {
+                    commitments: (rec.commitments || []).filter(c => c.id !== commit.id),
+                });
+                continue;
+            }
 
             // 🔑 把 char 自己刚发的消息追加进后端滑窗，否则 user 一直不回复时，下次 tick 用的
             //    还是同一份旧上下文 → AI 看不到自己发过什么 → 反复说类似的话 = 重复消息。
@@ -432,11 +500,14 @@ export async function runProactiveTick(env) {
             const nextStreak = (rec.mode === 'interval') ? prevStreak : prevStreak + 1;
             stage = 'update_context';
             await proactive.patch(rec.inboxId, rec.userId, rec.charId, {
+                ...(commit ? { commitments: (rec.commitments || []).filter(c => c.id !== commit.id) } : {}),
                 lifeState: { ...ls, lastImpulseAt: now, lastProactiveSentAt: now, unansweredStreak: nextStreak },
                 recentMessages: nextWindow,
                 // 🕒 自己刚发完 → lastInteractionAt 也推进到现在，否则「距上次多久」一直从旧时间算，
                 //    下次 tick 会以为隔了很久（其实自己刚发过）→ 误触发频繁主动 / since 文本失真。
                 lastInteractionAt: now,
+                ...(nextCapSends(rec, now) ? { capSends: nextCapSends(rec, now) } : {}),
+                ...(Object.keys(randomPicks).length ? { lastRandomPicks: { ...(rec.lastRandomPicks || {}), ...randomPicks } } : {}),
             });
 
             // 发推送叫醒——像微信那样【逐条气泡分开弹 + 带消息内容 + 角色名标题】，
