@@ -25,6 +25,28 @@ export const BACKEND_FIRE_COOLDOWN_MS = 20 * 60 * 1000;
 //   也不白占满 20min（否则用户要等很久才收到下一条）。设成「失败那刻起 5min 后可再试」。
 export const BACKEND_FAIL_COOLDOWN_MS = 5 * 60 * 1000;
 
+const timestamp = (value) => Number.isFinite(Number(value)) && Number(value) > 0 ? Number(value) : 0;
+
+// App snapshots can predate a cloud send, especially after changing presets.
+// Keep delivery clocks monotonic at the final store write, so an old snapshot
+// cannot reopen the six-hour safety floor or erase recent-send damping.
+// Other client state (mood, reply streak, settings and stop controls) still updates.
+export function preserveProactiveProgress(previous, incoming) {
+    const next = { ...incoming };
+    if (Object.hasOwn(incoming, 'lastInteractionAt')) {
+        next.lastInteractionAt = Math.max(timestamp(previous?.lastInteractionAt),
+            timestamp(previous?.lifeState?.lastProactiveSentAt), timestamp(incoming.lastInteractionAt));
+    }
+    if (incoming.lifeState && typeof incoming.lifeState === 'object' && !Array.isArray(incoming.lifeState)) {
+        next.lifeState = { ...incoming.lifeState };
+        for (const field of ['lastImpulseAt', 'lastProactiveSentAt']) {
+            const previousAt = timestamp(previous?.lifeState?.[field]);
+            if (previousAt > timestamp(incoming.lifeState[field])) next.lifeState[field] = previousAt;
+        }
+    }
+    return next;
+}
+
 // lifeState.updatedAt is a client heartbeat, not a change to the character state.
 // Keep all other fields significant, including cooldowns and interaction times.
 function sameRecordFields(previous, incoming) {
@@ -91,12 +113,14 @@ export class MemoryProactiveStore {
     async upsert(rec) {
         const key = makePairKey(rec.inboxId, rec.userId, rec.charId);
         const prev = this.map.get(key) || {};
+        rec = preserveProactiveProgress(prev, rec);
         this.map.set(key, { ...prev, ...rec, updatedAt: rec.updatedAt || Date.now() });
     }
     async patch(inboxId, userId, charId, patch) {
         const key = makePairKey(inboxId, userId, charId);
         const prev = this.map.get(key);
         if (!prev) return false;
+        patch = preserveProactiveProgress(prev, patch);
         this.map.set(key, { ...prev, ...patch, updatedAt: Date.now() });
         return true;
     }
@@ -180,6 +204,7 @@ class KvProactiveStore {
         const prevRaw = await this.kv.get(key);
         const prev = prevRaw ? JSON.parse(prevRaw) : {};
         const now = Date.now();
+        rec = preserveProactiveProgress(prev, rec);
         if (!prevRaw || !sameRecordFields(prev, rec) || !recentlySaved(prev, now)) {
             await this.kv.put(key, JSON.stringify({ ...prev, ...rec, updatedAt: now }));
         }
@@ -190,6 +215,7 @@ class KvProactiveStore {
         const prevRaw = await this.kv.get(key);
         if (!prevRaw) return false;
         const prev = JSON.parse(prevRaw);
+        patch = preserveProactiveProgress(prev, patch);
         // 💸 内容完全没变（手机回前台补课 / 重复同步同一份滑窗）就不写：KV 免费版每天只有 1000 次写入。
         //    ⚠️ updatedAt 也不刷新——但「陈旧注册」判定看 updatedAt，内容不变超过一天仍要刷一次，免得被误判僵尸对。
         const unchanged = sameRecordFields(prev, patch);

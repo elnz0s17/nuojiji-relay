@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { createApp } from '../src/app.js';
 import { createProactiveStore, makePairKey } from '../src/store/proactiveStore.js';
 import { runProactiveTick } from '../src/proactive/tick.js';
 
@@ -66,6 +67,38 @@ function assertPrivateDataAbsent(f) {
     assert.ok(!text.includes(PRIVATE_TEXT));
     assert.ok(!text.includes(PRIVATE_KEY));
     assert.ok(!text.includes('private-device-token'));
+}
+
+for (const path of ['/proactive/register', '/proactive/sync-messages']) {
+    test(`a stale App ${path} cannot reactivate the six-hour safety floor after a successful send`, async t => {
+        const f = await fixture(t, [{ charId: 'a',
+            lastInteractionAt: 0,
+            lifeState: { unansweredStreak: 2, moodIntensity: 0.1, lastImpulseAt: 0, lastProactiveSentAt: 0 },
+            proactiveProfile: { weights: { silence: 1 }, silenceSaturationHours: 24, threshold: 0.62, quietHours: [0, 0] },
+        }]);
+        f.env.RELAY_SECRET = 'test-sync-secret';
+        const staleClientSnapshot = structuredClone(await f.store.get('inbox', 'user', 'a'));
+        fakeGeneration(t, f);
+        assert.equal((await runProactiveTick(f.env)).fired, 1);
+        const sentAt = Date.now();
+        assert.equal(f.entries().at(-1).factors.safetyFloor, true);
+
+        f.advance(10 * MINUTE);
+        const response = await createApp().request(path, {
+            method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer test-sync-secret' },
+            body: JSON.stringify(staleClientSnapshot),
+        }, f.env);
+        assert.equal(response.status, 200);
+        const saved = await f.store.get('inbox', 'user', 'a');
+        const writesBefore = f.kv.writes.length;
+        assert.equal((await runProactiveTick(f.env)).fired, 0);
+        assert.equal(saved.lifeState.lastImpulseAt, sentAt);
+        assert.equal(saved.lifeState.lastProactiveSentAt, sentAt);
+        assert.equal(saved.lastInteractionAt, sentAt);
+        assert.equal(f.entries().at(-1).reasonCode, 'unanswered_limit');
+        assert.equal(f.kv.writes.length, writesBefore, 'the following skipped scan adds no KV writes');
+        assertPrivateDataAbsent(f);
+    });
 }
 
 test('two non-triggering roles get distinct explanations with no KV writes or AI calls', async t => {

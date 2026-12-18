@@ -34,7 +34,8 @@ export function mergeIncomingWindow(existing, incoming, incomingLast) {
         : [];
     return {
         recentMessages: [...inc, ...newer].slice(-PROACTIVE_WINDOW_CAP),
-        // 只保護聊天橋接記下的時間（bridgeInteractionAt）；後端自己發主動消息推進的那個照舊讓手機校正
+        // Store writes also preserve newer cloud-send clocks, so a stale App
+        // snapshot cannot rewind the effective interaction time.
         lastInteractionAt: Math.max(Number(incomingLast) || 0, Number(existing?.bridgeInteractionAt) || 0),
     };
 }

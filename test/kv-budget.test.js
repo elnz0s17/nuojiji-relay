@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createApp, putIfChanged } from '../src/app.js';
-import { createProactiveStore, makePairKey } from '../src/store/proactiveStore.js';
+import { createProactiveStore, makePairKey, MemoryProactiveStore } from '../src/store/proactiveStore.js';
 import { createSubStore } from '../src/store/subStore.js';
 
 const DAY = 24 * 60 * 60 * 1000;
@@ -159,3 +159,66 @@ test('protected maintenance endpoints still reject unauthorized requests', async
     assert.equal(response.status, 401);
     assert.equal(kv.writes.length, 0);
 });
+
+for (const kind of ['memory', 'kv']) {
+    async function progressFixture(t) {
+        const f = fixture(t);
+        const store = kind === 'memory' ? new MemoryProactiveStore() : await createProactiveStore(f.env);
+        const oldAt = Date.now() - 8 * 60 * 60 * 1000;
+        const record = { ...registration, lastInteractionAt: oldAt,
+            lifeState: { moodIntensity: 0.1, unansweredStreak: 2, lastImpulseAt: oldAt, lastProactiveSentAt: oldAt } };
+        await store.upsert(record);
+        const sentAt = Date.now();
+        await store.patch(record.inboxId, record.userId, record.charId, {
+            lastInteractionAt: sentAt,
+            lifeState: { ...record.lifeState, lastImpulseAt: sentAt, lastProactiveSentAt: sentAt },
+        });
+        return { ...f, store, record, sentAt,
+            read: () => store.get(record.inboxId, record.userId, record.charId),
+            patch: (p) => store.patch(record.inboxId, record.userId, record.charId, p) };
+    }
+
+    test(`${kind}: stale snapshots preserve send clocks and repeat without extra KV writes`, async t => {
+        const f = await progressFixture(t);
+        const writesBefore = f.kv.writes.length;
+        for (let i = 0; i < 10; i++) {
+            await f.store.upsert(f.record);
+            await f.patch({ lastInteractionAt: 0, lifeState: { ...f.record.lifeState, updatedAt: i } });
+        }
+        const saved = await f.read();
+        assert.equal(saved.lastInteractionAt, f.sentAt);
+        assert.equal(saved.lifeState.lastImpulseAt, f.sentAt);
+        assert.equal(saved.lifeState.lastProactiveSentAt, f.sentAt);
+        assert.equal(f.kv.writes.length, writesBefore);
+        assert.ok(f.record.lastInteractionAt < f.sentAt, 'the incoming snapshot is not mutated');
+    });
+
+    test(`${kind}: fresh replies, character settings, send caps and stop controls still update`, async t => {
+        const f = await progressFixture(t);
+        f.advance(60_000);
+        const replyAt = Date.now();
+        await f.patch({ lastInteractionAt: replyAt, enabled: false,
+            sendCap: { count: 1, windowMs: 3600_000 },
+            lifeState: { moodIntensity: 0.8, unansweredStreak: 0, lastImpulseAt: 0, lastProactiveSentAt: 0 },
+        });
+        const saved = await f.read();
+        assert.equal(saved.lastInteractionAt, replyAt);
+        assert.equal(saved.lifeState.moodIntensity, 0.8);
+        assert.equal(saved.lifeState.unansweredStreak, 0);
+        assert.equal(saved.lifeState.lastImpulseAt, f.sentAt);
+        assert.equal(saved.lifeState.lastProactiveSentAt, f.sentAt);
+        assert.equal(saved.enabled, false);
+        assert.deepEqual(saved.sendCap, { count: 1, windowMs: 3600_000 });
+    });
+
+    test(`${kind}: explicit unregistration permits a fresh registration without old clocks`, async t => {
+        const f = await progressFixture(t);
+        await f.store.remove(f.record.inboxId, f.record.userId, f.record.charId);
+        await f.store.upsert({ ...f.record, lastInteractionAt: 0,
+            lifeState: { lastImpulseAt: 0, lastProactiveSentAt: 0, unansweredStreak: 0 } });
+        const saved = await f.read();
+        assert.equal(saved.lastInteractionAt, 0);
+        assert.equal(saved.lifeState.lastImpulseAt, 0);
+        assert.equal(saved.lifeState.lastProactiveSentAt, 0);
+    });
+}
