@@ -198,6 +198,7 @@ for (const kind of ['memory', 'kv']) {
         f.advance(60_000);
         const replyAt = Date.now();
         await f.patch({ lastInteractionAt: replyAt, enabled: false,
+            recentMessages: [...f.record.recentMessages, { sender: 'me', text: 'a new reply', timestamp: replyAt }],
             sendCap: { count: 1, windowMs: 3600_000 },
             lifeState: { moodIntensity: 0.8, unansweredStreak: 0, lastImpulseAt: 0, lastProactiveSentAt: 0 },
         });
@@ -220,5 +221,58 @@ for (const kind of ['memory', 'kv']) {
         assert.equal(saved.lastInteractionAt, 0);
         assert.equal(saved.lifeState.lastImpulseAt, 0);
         assert.equal(saved.lifeState.lastProactiveSentAt, 0);
+    });
+}
+
+for (const kind of ['memory', 'kv']) {
+    test(`${kind}: actual user replies reset stale App counts and old syncs cannot restore them`, async t => {
+        const f = fixture(t);
+        const store = kind === 'memory' ? new MemoryProactiveStore() : await createProactiveStore(f.env);
+        const at = Date.now(), sendAt = at - 60_000;
+        const record = { ...registration, recentMessages: [], lastInteractionAt: sendAt,
+            lifeState: { mood: 'neutral', unansweredStreak: 2, lastProactiveSentAt: sendAt, lastImpulseAt: sendAt } };
+        await store.upsert(record);
+        const patch = p => store.patch(record.inboxId, record.userId, record.charId, p);
+        const read = () => store.get(record.inboxId, record.userId, record.charId);
+        const reply = { sender: 'me', text: 'my actual reply', timestamp: new Date(at).toISOString() };
+        const stale = { recentMessages: [reply], lastInteractionAt: at, lifeState: { ...record.lifeState } };
+        await patch(stale);
+        assert.equal((await read()).lifeState.unansweredStreak, 0);
+        assert.equal((await read()).lastUserReplyAt, at);
+        const afterReset = f.kv.writes.length;
+        for (let i = 0; i < 10; i++) await patch({ ...stale, lifeState: { ...stale.lifeState, updatedAt: i } });
+        assert.equal(f.kv.writes.length, afterReset, 'repeated old App snapshots do not add writes');
+
+        f.advance(15 * 60_000);
+        const nextSend = Date.now();
+        await patch({ lastInteractionAt: nextSend,
+            lifeState: { ...(await read()).lifeState, unansweredStreak: 1, lastImpulseAt: nextSend, lastProactiveSentAt: nextSend } });
+        assert.equal((await read()).lifeState.unansweredStreak, 1, 'a new proactive round counts normally');
+        const afterSend = f.kv.writes.length;
+        for (const count of [2, 0, 2]) await patch({ ...stale, lifeState: { ...stale.lifeState, unansweredStreak: count } });
+        assert.equal((await read()).lifeState.unansweredStreak, 1, 'a pre-send App snapshot can neither increase nor reset the new streak');
+        assert.equal(f.kv.writes.length, afterSend);
+
+        f.advance(60_000);
+        await patch({ recentMessages: [{ sender: 'me', text: 'another actual reply', timestamp: Date.now() }],
+            lifeState: { ...(await read()).lifeState, unansweredStreak: 2 } });
+        assert.equal((await read()).lifeState.unansweredStreak, 0);
+    });
+
+    test(`${kind}: reading messages, assistant messages, and older replies do not clear the cap`, async t => {
+        const f = fixture(t);
+        const store = kind === 'memory' ? new MemoryProactiveStore() : await createProactiveStore(f.env);
+        const at = Date.now();
+        await store.upsert({ ...registration, lastInteractionAt: at,
+            recentMessages: [{ sender: 'me', text: 'old reply', timestamp: at - 10_000 }],
+            lifeState: { unansweredStreak: 2, lastProactiveSentAt: at, lastImpulseAt: at } });
+        f.advance(60_000);
+        await store.patch(registration.inboxId, registration.userId, registration.charId, {
+            lastInteractionAt: Date.now(),
+            recentMessages: [{ sender: 'them', text: 'an ordinary assistant reply', timestamp: Date.now() },
+                { sender: 'me', text: 'missing timestamp' }, { role: 'user', text: 'invalid timestamp', timestamp: 'invalid' }],
+            lifeState: { unansweredStreak: 2, updatedAt: Date.now() },
+        });
+        assert.equal((await store.get(registration.inboxId, registration.userId, registration.charId)).lifeState.unansweredStreak, 2);
     });
 }

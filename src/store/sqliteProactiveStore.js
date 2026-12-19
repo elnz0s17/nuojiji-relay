@@ -1,7 +1,7 @@
 // 持久主动状态（Node，RELAY_STORE=sqlite）。整条 record 以 JSON 存一列，简单可靠。
 
 import { createRequire } from 'node:module';
-import { makePairKey, preserveProactiveProgress } from './proactiveStore.js';
+import { makePairKey, preserveProactiveProgress, withUserReplyProgress } from './proactiveStore.js';
 
 // 计算式 require：阻止 esbuild/wrangler 把 better-sqlite3(Node-only)静态打进 Workers bundle。
 function loadSqlite() {
@@ -83,7 +83,7 @@ export class SqliteProactiveStore {
         const row = this.db.prepare('SELECT lastFiredAt FROM proactive_fire WHERE pairKey = ?')
             .get(makePairKey(rec.inboxId, rec.userId, rec.charId));
         if (row) rec.lastFiredAt = Number(row.lastFiredAt) || 0;
-        return rec;
+        return withUserReplyProgress(rec);
     }
     // inbox 级暂停：走线下剧情时手机端调 /proactive/pause，tick 跳过该 inbox 的所有 pair。
     async setPause(inboxId, pausedUntil) {

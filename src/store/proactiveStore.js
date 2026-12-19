@@ -27,11 +27,36 @@ export const BACKEND_FAIL_COOLDOWN_MS = 5 * 60 * 1000;
 
 const timestamp = (value) => Number.isFinite(Number(value)) && Number(value) > 0 ? Number(value) : 0;
 
+function latestUserReply(messages) {
+    return (Array.isArray(messages) ? messages : []).reduce((latest, message) => {
+        if (!message || (message.sender !== 'me' && message.role !== 'user')) return latest;
+        const value = message.timestamp;
+        const at = timestamp(value) || (typeof value === 'string' ? timestamp(Date.parse(value)) : 0);
+        return Math.max(latest, at);
+    }, 0);
+}
+
+const lastProactiveAt = record => Math.max(timestamp(record?.lifeState?.lastProactiveSentAt),
+    timestamp(record?.lifeState?.lastImpulseAt));
+
+// Old App versions can sync new conversation messages alongside an unchanged
+// unansweredStreak. Actual timestamped user replies are authoritative. Apply on
+// reads too: existing records recover immediately without migration KV writes.
+export function withUserReplyProgress(record) {
+    if (!record) return record;
+    const replyAt = Math.max(timestamp(record.lastUserReplyAt), latestUserReply(record.recentMessages));
+    if (!replyAt || replyAt <= lastProactiveAt(record)) return record;
+    return { ...record, lastUserReplyAt: replyAt,
+        lifeState: { ...(record.lifeState || {}), unansweredStreak: 0, streakAnchorAt: replyAt } };
+}
+
 // App snapshots can predate a cloud send, especially after changing presets.
 // Keep delivery clocks monotonic at the final store write, so an old snapshot
 // cannot reopen the six-hour safety floor or erase recent-send damping.
-// Other client state (mood, reply streak, settings and stop controls) still updates.
+// Other client state (mood, settings and stop controls) still updates; reply
+// counts are reconciled with actual conversation messages below.
 export function preserveProactiveProgress(previous, incoming) {
+    previous = withUserReplyProgress(previous);
     const next = { ...incoming };
     if (Object.hasOwn(incoming, 'lastInteractionAt')) {
         next.lastInteractionAt = Math.max(timestamp(previous?.lastInteractionAt),
@@ -43,6 +68,21 @@ export function preserveProactiveProgress(previous, incoming) {
             const previousAt = timestamp(previous?.lifeState?.[field]);
             if (previousAt > timestamp(incoming.lifeState[field])) next.lifeState[field] = previousAt;
         }
+        // Once a user reply has established the current streak, a client
+        // snapshot with no newer proactive send cannot raise it or rewind it.
+        // A new cloud/local send still supplies its own advanced timestamp.
+        if (previous?.lastUserReplyAt && lastProactiveAt(next) <= lastProactiveAt(previous)) {
+            next.lifeState.unansweredStreak = previous.lifeState?.unansweredStreak || 0;
+            next.lifeState.streakAnchorAt = previous.lastUserReplyAt;
+        }
+    }
+    if (previous?.lastUserReplyAt) {
+        next.lastUserReplyAt = Math.max(timestamp(previous.lastUserReplyAt), timestamp(incoming.lastUserReplyAt));
+    }
+    const reconciled = withUserReplyProgress({ ...previous, ...next });
+    if (reconciled.lastUserReplyAt) {
+        next.lastUserReplyAt = reconciled.lastUserReplyAt;
+        next.lifeState = { ...reconciled.lifeState, streakAnchorAt: reconciled.lastUserReplyAt };
     }
     return next;
 }
@@ -154,7 +194,7 @@ export class MemoryProactiveStore {
     async releaseTickLock() { this._tickLockUntil = 0; }
     async getTickCursor() { return this._tickCursor || 0; }
     async setTickCursor(n) { this._tickCursor = Number(n) || 0; }
-    _withFire(r) { const lf = this.fireMap.get(makePairKey(r.inboxId, r.userId, r.charId)); return lf != null ? { ...r, lastFiredAt: lf } : r; }
+    _withFire(r) { const lf = this.fireMap.get(makePairKey(r.inboxId, r.userId, r.charId)); return withUserReplyProgress(lf != null ? { ...r, lastFiredAt: lf } : r); }
     async listEnabled() { return [...this.map.values()].filter(r => r.enabled).map(r => this._withFire(r)); }
     async listByInbox(inboxId) { return [...this.map.values()].filter(r => r.inboxId === inboxId).map(r => this._withFire(r)); }
     async get(inboxId, userId, charId) {
@@ -274,7 +314,7 @@ class KvProactiveStore {
             // 用独立 key 的 lastFiredAt 覆盖 blob 里可能过期的值（blob 的 lastFiredAt 已弃用，只留兼容）
             const pf = await this.kv.get(`pf:${pairKey}`);
             if (pf != null) rec.lastFiredAt = Number(pf) || 0;
-            out.push(rec);
+            out.push(withUserReplyProgress(rec));
         }
         return out;
     }
@@ -282,6 +322,6 @@ class KvProactiveStore {
     async listByInbox(inboxId) { return (await this._all()).filter(r => r.inboxId === inboxId); }
     async get(inboxId, userId, charId) {
         const raw = await this.kv.get(`p:${makePairKey(inboxId, userId, charId)}`);
-        return raw ? JSON.parse(raw) : null;
+        return raw ? withUserReplyProgress(JSON.parse(raw)) : null;
     }
 }

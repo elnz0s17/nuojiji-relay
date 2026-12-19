@@ -122,6 +122,46 @@ test('two non-triggering roles get distinct explanations with no KV writes or AI
     assertPrivateDataAbsent(f);
 });
 
+test('a legacy synced reply clears the effective cap on reads and scans without a migration write', async t => {
+    const stamp = Date.UTC(2026, 10, 24, 4, 0);
+    const f = await fixture(t, [{ charId: 'a', lifeState: { unansweredStreak: 2,
+        lastProactiveSentAt: stamp - 60 * MINUTE, lastImpulseAt: stamp - 60 * MINUTE } }]);
+    const key = `p:${makePairKey('inbox', 'user', 'a')}`;
+    const raw = JSON.parse(f.kv.rows.get(key));
+    raw.recentMessages = [{ sender: 'me', text: PRIVATE_TEXT, timestamp: stamp - MINUTE }];
+    raw.lastInteractionAt = stamp - MINUTE;
+    f.kv.rows.set(key, JSON.stringify(raw));
+    f.kv.writes.length = 0;
+    t.mock.method(globalThis, 'fetch', () => { throw new Error('low score must not call AI'); });
+    assert.equal((await f.store.get('inbox', 'user', 'a')).lifeState.unansweredStreak, 0);
+    assert.equal((await f.store.listEnabled())[0].lifeState.unansweredStreak, 0);
+    assert.equal((await f.store.listByInbox('inbox'))[0].lifeState.unansweredStreak, 0);
+    assert.equal((await runProactiveTick(f.env)).fired, 0);
+    assert.equal(f.entries().at(-1).reasonCode, 'score_below_threshold');
+    assert.deepEqual(f.kv.writes, []);
+    assertPrivateDataAbsent(f);
+});
+
+for (const path of ['/proactive/register', '/proactive/sync-messages']) {
+    test(`a new user reply in ${path} resets the count even when App lifeState still says two`, async t => {
+        const stamp = Date.UTC(2026, 10, 24, 4, 0);
+        const f = await fixture(t, [{ charId: 'a', lifeState: { unansweredStreak: 2,
+            lastProactiveSentAt: stamp - 60 * MINUTE, lastImpulseAt: stamp - 60 * MINUTE } }]);
+        f.env.RELAY_SECRET = 'test-sync-secret';
+        const body = { ...(await f.store.get('inbox', 'user', 'a')),
+            recentMessages: [{ sender: 'me', text: PRIVATE_TEXT, timestamp: stamp - MINUTE }] };
+        const response = await createApp().request(path, {
+            method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer test-sync-secret' },
+            body: JSON.stringify(body),
+        }, f.env);
+        assert.equal(response.status, 200);
+        const saved = await f.store.get('inbox', 'user', 'a');
+        assert.equal(saved.lifeState.unansweredStreak, 0);
+        assert.equal(saved.lastUserReplyAt, stamp - MINUTE);
+        assertPrivateDataAbsent(f);
+    });
+}
+
 test('unanswered streak and cooldown are distinguished from unperformed evaluation', async t => {
     const f = await fixture(t, [{ charId: 'a', lifeState: { unansweredStreak: 2 } }, { charId: 'b' }]);
     f.seedFire('b', f.now - 30_000);

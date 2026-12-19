@@ -150,6 +150,8 @@ function logRoleCheck(rec, tickId, result, verdict = null) {
             ...(score != null ? { score } : {}), ...(threshold != null ? { threshold } : {}),
             ...(verdict ? { decisionFire: !!verdict.fire, factors } : {}),
             ...(commitmentId != null ? { triggerSource: 'commitment', commitmentId } : {}),
+            ...(number(rec.lifeState?.unansweredStreak) != null ? { unansweredStreakAtCheck: rec.lifeState.unansweredStreak } : {}),
+            ...(number(rec.lastUserReplyAt) != null ? { lastUserReplyAt: rec.lastUserReplyAt } : {}),
             message: `[主动检查] ${role}｜${result.checked === false ? '未检查' : '已检查'}｜${trigger}${result.reason}${scoring}`,
         };
         if (result.status.includes('failed') || result.status === 'saved_with_error') console.warn(entry);
