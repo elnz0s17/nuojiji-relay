@@ -2,7 +2,7 @@
 // worker.js 的 scheduled 和 server.js 的 node-cron 都调 runProactiveTick(env)。
 
 import { isSendCapReached, nextCapSends } from './sendCap.js';
-import { createProactiveStore, BACKEND_FAIL_COOLDOWN_MS, PROACTIVE_WINDOW_CAP } from '../store/proactiveStore.js';
+import { createProactiveStore, BACKEND_FAIL_COOLDOWN_MS, PROACTIVE_WINDOW_CAP, makePairKey } from '../store/proactiveStore.js';
 import { createOutboxStore } from '../store/outboxStore.js';
 import { createSubStore } from '../store/subStore.js';
 import { shouldFire, shouldFireInterval, resolveLocalHour, intervalToMs } from './impulseEngine.js';
@@ -16,6 +16,7 @@ import { createKvStore } from '../store/kvStore.js';
 import { readTickMinutes, DEFAULT_TICK_MINUTES } from './tickConfig.js';
 import { weatherOccasion } from './weatherWatch.js';
 import { renderRandomSlots } from '../util/randomSlots.js';
+import { commitmentClaimSlot, readCommitmentHistory, commitmentWasClaimed, COMMITMENT_ONCE_MS } from './commitments.js';
 
 // 把滑窗消息渲染成转录文本（喂进 promptTemplate 的 {{RECENT_MESSAGES}}）
 // 🧭 誰 / 何時：用真名（角色標 (you)）+ 時間章（關閉時間感知不帶；自定義時間帶劇情時間）。
@@ -57,7 +58,6 @@ function fillTemplate(template, { transcript, reason, memory }) {
 // ⏰ 时间承诺：到点后这么久之内都补发（和手机端本地后台同一个宽限）
 export const COMMITMENT_GRACE_MS = 30 * 60 * 1000;
 // 一条承诺只触发一次：用合成的「角色 id」占一个独立的 lastFired 槽（CAS），重叠的两轮 cron / 手机重送清单都不会让它发第二次
-const COMMITMENT_ONCE_MS = 3 * 24 * 60 * 60 * 1000;
 const commitmentSlot = (charId, id) => `${charId}#commit:${id}`;
 // 模型判定「已取消 / 已完成」的静默标记（宽松比对，同手机端 commitmentExtractor 的 SKIP_RE）
 const SKIP_COMMITMENT_RE = /\[\s*SKIP[\s_-]*COMMITMENT|^\s*SKIP[_-]COMMITMENT/i;
@@ -141,13 +141,16 @@ function logRoleCheck(rec, tickId, result, verdict = null) {
             else if (number(value) != null) factors[key] = number(value);
         }
         const scoring = score != null && threshold != null ? `；分数 ${score} / 门槛 ${threshold}` : '';
+        const commitmentId = verdict?.commitmentId != null ? String(verdict.commitmentId).replace(/[\r\n\t]/g, ' ').slice(0, 128) : null;
+        const trigger = commitmentId != null ? `到点任务 ${commitmentId}｜` : '';
         const entry = {
             event: 'proactive_check', tickId, role,
             charId: String(rec.charId || '').slice(0, 128), mode: rec.mode || 'impulse',
             ...result, evaluated: verdict != null,
             ...(score != null ? { score } : {}), ...(threshold != null ? { threshold } : {}),
             ...(verdict ? { decisionFire: !!verdict.fire, factors } : {}),
-            message: `[主动检查] ${role}｜${result.checked === false ? '未检查' : '已检查'}｜${result.reason}${scoring}`,
+            ...(commitmentId != null ? { triggerSource: 'commitment', commitmentId } : {}),
+            message: `[主动检查] ${role}｜${result.checked === false ? '未检查' : '已检查'}｜${trigger}${result.reason}${scoring}`,
         };
         if (result.status.includes('failed') || result.status === 'saved_with_error') console.warn(entry);
         else console.info(entry);
@@ -265,6 +268,28 @@ export async function runProactiveTick(env) {
             if (!commit && rec.weatherWatch) {
                 try { commit = await weatherOccasion(rec, now); } catch { commit = null; }
             }
+            // Check completion before taking the tick lock: duplicate scans read
+            // existing marks only, and never call AI or add KV writes.
+            let commitSlot = null, commitmentHistoryKey = null;
+            if (commit) {
+                commitSlot = await commitmentClaimSlot(rec.charId, commit, rec);
+                const legacySlot = commitmentSlot(rec.charId, commit.id);
+                const legacyAt = await proactive.getLastFired(rec.inboxId, rec.userId, legacySlot);
+                const historyKv = await createKvStore(env);
+                commitmentHistoryKey = commitSlot !== legacySlot ? `pc:${makePairKey(rec.inboxId, rec.userId, rec.charId)}` : null;
+                const prior = commitmentHistoryKey
+                    ? commitmentWasClaimed(await readCommitmentHistory(historyKv, commitmentHistoryKey, now), commit, commitSlot) : null;
+                if ((legacyAt && now - legacyAt < COMMITMENT_ONCE_MS)
+                    || prior) {
+                    verdict = { fire: false, commitmentId: commit.id };
+                    const sameContent = prior === 'content';
+                    result = { checked: true, status: 'skipped',
+                        reasonCode: sameContent ? 'commitment_duplicate_content' : 'commitment_already_claimed',
+                        reason: sameContent ? '同一天的相同承诺已经处理过，忽略重新编号或重复同步的任务'
+                            : '这条承诺或到点事件已经触发过，本轮不重复发送' };
+                    continue;
+                }
+            }
             const cooldownMs = pairCooldownMs(rec);
             if (!commit && rec.lastFiredAt && (now - rec.lastFiredAt) < cooldownMs) {
                 const remainingMinutes = Math.ceil((rec.lastFiredAt + cooldownMs - now) / 60_000);
@@ -281,7 +306,7 @@ export async function runProactiveTick(env) {
             // 两种触发档：'impulse'(真人模式) / 'interval'(普通后台主动，计时+概率高中低)
             stage = 'evaluate';
             if (commit) {
-                verdict = { fire: true, reason: commit.reason || 'commitment due' };
+                verdict = { fire: true, reason: commit.reason || 'commitment due', commitmentId: commit.id };
             } else if (rec.mode === 'interval') {
                 verdict = shouldFireInterval({
                     now, lastFiredAt: rec.lastFiredAt || 0,
@@ -341,9 +366,23 @@ export async function runProactiveTick(env) {
             }
             stage = 'claim_role';
             if (commit) {
-                const once = await proactive.claimFireIfStale(
-                    rec.inboxId, rec.userId, commitmentSlot(rec.charId, commit.id), now, COMMITMENT_ONCE_MS
-                );
+                let once;
+                if (commitmentHistoryKey) {
+                    // Replace the old per-ID claim write with one history write.
+                    // Re-read under the tick lock; App registration/sync never
+                    // writes this independent history, even with stale state.
+                    const historyKv = await createKvStore(env);
+                    const history = await readCommitmentHistory(historyKv, commitmentHistoryKey, now);
+                    const prior = commitmentWasClaimed(history, commit, commitSlot);
+                    once = !prior;
+                    if (once) await historyKv.put(commitmentHistoryKey,
+                        JSON.stringify([...history, { id: String(commit.id), slot: commitSlot, at: now }].slice(-512)),
+                        { expirationTtl: COMMITMENT_ONCE_MS / 1000 });
+                } else {
+                    once = await proactive.claimFireIfStale(
+                        rec.inboxId, rec.userId, commitSlot, now, COMMITMENT_ONCE_MS
+                    );
+                }
                 if (!once) {
                     result = { checked: true, status: 'skipped', reasonCode: 'commitment_already_claimed', reason: '这条承诺或到点事件已经触发过，本轮不重复发送' };
                     continue;

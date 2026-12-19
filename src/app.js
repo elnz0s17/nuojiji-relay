@@ -27,6 +27,7 @@ import { registerNoticeRoutes } from './push/noticeRoutes.js';
 import { normalizeSendCap, normalizeSendTimes } from './proactive/sendCap.js';
 import { mergeIncomingWindow } from './proactive/windowMerge.js';
 import { normalizeRandomSlots } from './util/randomSlots.js';
+import { dedupePendingCommitments } from './proactive/commitments.js';
 
 const VERSION = '1.3.1';
 // 這版中繼認得的功能模組（App「雲端功能」頁據此提示哪些要更新中繼）
@@ -40,15 +41,15 @@ const MCP_SERVERS_MAX_COUNT = 64;
 
 // ⏰ 时间承诺清单：只留结构正确的；数量 / 单条大小封顶防 KV 值撑爆（不改内容）
 const COMMITMENTS_MAX = 50;
-function normalizeCommitments(list) {
-    return list
+function normalizeCommitments(list, context = {}) {
+    return dedupePendingCommitments(list
         .filter(c => c && c.id != null && Number.isFinite(Number(c.triggerAt)) && typeof c.block === 'string' && c.block.length < 20000)
         .slice(0, COMMITMENTS_MAX)
         .map(c => ({
             id: String(c.id), triggerAt: Number(c.triggerAt), block: c.block, reason: typeof c.reason === 'string' ? c.reason : '',
             // 同一組（例如同一個節日）一個 inbox 只讓一位角色開口
             ...(typeof c.group === 'string' && c.group ? { group: c.group } : {}),
-        }));
+        })), context);
 }
 
 // 🌦️ 天氣提醒設定：座標 + 用戶當地 UTC 偏移 + 幾點看 + 各種天氣的提示詞段落（App 給）
@@ -501,7 +502,7 @@ export function createApp() {
             avatarUrl: typeof avatarUrl === 'string' ? avatarUrl : null, // 🖼️ 角色头像公开 URL，推送时带给 iOS 通知扩展显示在左侧
             notifPrivacy: !!notifPrivacy, // 🔒 通知隐私模式：推送时正文换「你有一条新消息」，标题/头像保留
             // ⏰ 时间承诺（「三点再聊」「明早叫你」）：到点优先触发，不看冲动值 / 冷却（措辞全由手机端带来）
-            ...(Array.isArray(commitments) ? { commitments: normalizeCommitments(commitments) } : {}),
+            ...(Array.isArray(commitments) ? { commitments: normalizeCommitments(commitments, { charUtcOffsetSeconds, timeSpec }) } : {}),
             ...(weatherWatch !== undefined ? { weatherWatch: normalizeWeatherWatch(weatherWatch) } : {}),
             // 🔢 用户设的「一段时间内最多主动几次」（null = 不限）；appSends = 手机本机发过的时间，与中继自己记的 capSends 合并计数
             ...(sendCap !== undefined ? { sendCap: normalizeSendCap(sendCap), appSends: normalizeSendTimes(appSends) } : {}),
@@ -538,7 +539,7 @@ export function createApp() {
         const { proactive } = await getStores(c.env);
         const patch = {};
         // 💬 微信 / iMessage 聊天直接寫進後端滑窗；手機若還沒拉回那段就推舊窗口 → 合併，不讓它被蓋掉、互動時間也不倒退
-        const existing = (Array.isArray(recentMessages) || typeof lastInteractionAt === 'number')
+        const existing = (Array.isArray(recentMessages) || typeof lastInteractionAt === 'number' || Array.isArray(commitments))
             ? await proactive.get(inboxId, String(userId), String(charId)).catch(() => null) : null;
         if (Array.isArray(recentMessages)) {
             const merged = mergeIncomingWindow(existing, recentMessages, lastInteractionAt);
@@ -556,7 +557,7 @@ export function createApp() {
             if (randomSlots !== undefined) patch.randomSlots = normalizeRandomSlots(randomSlots);
         }
         if (timeSpec) patch.timeSpec = timeSpec;
-        if (Array.isArray(commitments)) patch.commitments = normalizeCommitments(commitments);
+        if (Array.isArray(commitments)) patch.commitments = normalizeCommitments(commitments, { ...existing, ...(timeSpec ? { timeSpec } : {}) });
         if (weatherWatch !== undefined) patch.weatherWatch = normalizeWeatherWatch(weatherWatch);
         if (sendCap !== undefined) { patch.sendCap = normalizeSendCap(sendCap); patch.appSends = normalizeSendTimes(appSends); }
         const ok = await proactive.patch(inboxId, String(userId), String(charId), patch);

@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { createApp } from '../src/app.js';
 import { createProactiveStore, makePairKey } from '../src/store/proactiveStore.js';
 import { runProactiveTick } from '../src/proactive/tick.js';
+import { commitmentClaimSlot } from '../src/proactive/commitments.js';
 
 const MINUTE = 60_000;
 const PRIVATE_TEXT = 'private-conversation-and-prompt';
@@ -242,7 +243,106 @@ test('an already claimed commitment is explained without repeating generation', 
     await runProactiveTick(f.env);
     assert.equal(f.entries()[0].reasonCode, 'commitment_already_claimed');
     assert.equal(f.entries()[0].saved, false);
-    assert.deepEqual(f.kv.writes, ['tick:lock']);
+    assert.deepEqual(f.kv.writes, []);
+});
+
+const promiseBlock = text => `[PROACTIVE — TIME COMMITMENT]\nPrior commitment: "${text}". Time arrived.\nIf done, output [SKIP_COMMITMENT:DONE].`;
+const promise = (id, at, text = PRIVATE_TEXT) => ({ id, triggerAt: at, block: promiseBlock(text), reason: 'a time commitment is due' });
+
+for (const path of ['/proactive/register', '/proactive/sync-messages']) {
+    test(`a renumbered completed promise from ${path} never generates or writes again`, async t => {
+        const stamp = Date.UTC(2026, 10, 24, 4, 0);
+        const f = await fixture(t, [{ charId: 'a', commitments: [promise('42', stamp - MINUTE)],
+            lifeState: { unansweredStreak: 2 } }]);
+        f.env.RELAY_SECRET = 'test-sync-secret';
+        const stale = structuredClone(await f.store.get('inbox', 'user', 'a'));
+        fakeGeneration(t, f);
+        assert.equal((await runProactiveTick(f.env)).fired, 1, 'a due promise still bypasses the ordinary streak cap');
+        const first = f.entries().at(-1);
+        assert.equal(first.triggerSource, 'commitment');
+        assert.equal(first.commitmentId, '42');
+        assert.match(first.message, /到点任务 42/);
+        assert.equal(f.kv.writes.length, 6, 'the history replaces the original claim; no added per-send write');
+        assert.equal(f.kv.writes.filter(k => k.startsWith('pc:')).length, 1);
+        assert.ok(!f.kv.rows.get(`pc:${makePairKey('inbox', 'user', 'a')}`).includes(PRIVATE_TEXT));
+
+        for (const id of ['44', '45', '46']) {
+            f.advance(15 * MINUTE);
+            const response = await createApp().request(path, {
+                method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer test-sync-secret' },
+                body: JSON.stringify({ ...stale, commitments: [promise(id, Date.now() - MINUTE, ` ${PRIVATE_TEXT.toUpperCase()}！ `)] }),
+            }, f.env);
+            assert.equal(response.status, 200);
+            const writesBefore = f.kv.writes.length;
+            t.mock.method(globalThis, 'fetch', () => { throw new Error('duplicate must never call AI or push'); });
+            assert.equal((await runProactiveTick(f.env)).fired, 0);
+            assert.equal(f.entries().at(-1).reasonCode, 'commitment_duplicate_content');
+            assert.equal(f.kv.writes.length, writesBefore, 'duplicate scans add zero KV writes');
+        }
+        assertPrivateDataAbsent(f);
+    });
+}
+
+test('a completed task ID remains protected if the App rewrites its description', async t => {
+    const stamp = Date.UTC(2026, 10, 24, 4, 0);
+    const f = await fixture(t, [{ charId: 'a', commitments: [promise('42', stamp - MINUTE)] }]);
+    fakeGeneration(t, f);
+    await runProactiveTick(f.env);
+    f.advance(15 * MINUTE);
+    await f.store.patch('inbox', 'user', 'a', { commitments: [promise('42', Date.now() - MINUTE, 'a rewritten description')] });
+    const writesBefore = f.kv.writes.length;
+    assert.equal((await runProactiveTick(f.env)).fired, 0);
+    assert.equal(f.entries().at(-1).reasonCode, 'commitment_already_claimed');
+    assert.equal(f.kv.writes.length, writesBefore);
+});
+
+test('distinct promises and the next local day remain eligible', async t => {
+    const stamp = Date.UTC(2026, 10, 24, 4, 0);
+    const f = await fixture(t, [{ charId: 'a', commitments: [promise('42', stamp - MINUTE)] }]);
+    fakeGeneration(t, f);
+    assert.equal((await runProactiveTick(f.env)).fired, 1);
+    f.advance(15 * MINUTE);
+    await f.store.patch('inbox', 'user', 'a', { commitments: [promise('43', Date.now() - MINUTE, 'a genuinely different promise')] });
+    assert.equal((await runProactiveTick(f.env)).fired, 1);
+    f.advance(24 * 60 * MINUTE);
+    await f.store.patch('inbox', 'user', 'a', { commitments: [promise('44', Date.now() - MINUTE)] });
+    assert.equal((await runProactiveTick(f.env)).fired, 1);
+});
+
+test('the same promise from another character is not suppressed', async t => {
+    const stamp = Date.UTC(2026, 10, 24, 4, 0);
+    const f = await fixture(t, [{ charId: 'a', commitments: [promise('42', stamp - MINUTE)] },
+        { charId: 'b', commitments: [promise('42', stamp - MINUTE)] }]);
+    fakeGeneration(t, f);
+    assert.equal((await runProactiveTick(f.env)).fired, 2);
+});
+
+test('the App receives only one pending copy of a promise with multiple IDs', async t => {
+    const stamp = Date.UTC(2026, 10, 24, 4, 0);
+    const f = await fixture(t, [{ charId: 'a' }]);
+    f.env.RELAY_SECRET = 'test-sync-secret';
+    const response = await createApp().request('/proactive/sync-messages', {
+        method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer test-sync-secret' },
+        body: JSON.stringify({ inboxId: 'inbox', userId: 'user', charId: 'a',
+            commitments: [promise('45', stamp + 30 * MINUTE), promise('44', stamp + MINUTE), promise('46', stamp + 45 * MINUTE)] }),
+    }, f.env);
+    assert.equal(response.status, 200);
+    const saved = await f.store.get('inbox', 'user', 'a');
+    assert.deepEqual(saved.commitments.map(c => c.id), ['44']);
+});
+
+test('a one-time completion backfill also blocks an already queued renumbered promise', async t => {
+    const stamp = Date.UTC(2026, 10, 24, 4, 0);
+    const queued = promise('45', stamp - MINUTE);
+    const f = await fixture(t, [{ charId: 'a', commitments: [queued] }]);
+    const rec = await f.store.get('inbox', 'user', 'a');
+    const slot = await commitmentClaimSlot('a', queued, rec);
+    f.kv.rows.set(`pc:${makePairKey('inbox', 'user', 'a')}`,
+        JSON.stringify([{ id: '44', slot, at: stamp - 45 * MINUTE }]));
+    t.mock.method(globalThis, 'fetch', () => { throw new Error('must not send the already completed reminder'); });
+    assert.equal((await runProactiveTick(f.env)).fired, 0);
+    assert.equal(f.entries().at(-1).reasonCode, 'commitment_duplicate_content');
+    assert.deepEqual(f.kv.writes, []);
 });
 
 test('a cancelled commitment saves its marker without a false failure log or notification', async t => {
